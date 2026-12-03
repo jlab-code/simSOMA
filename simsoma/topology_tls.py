@@ -17,11 +17,19 @@ reviewed and extended for simSOMA 0.2.0):
    expected for TreeQSM output, but possible), the child with the largest base diameter
    (then the longest) continues the axis and the others start new axes of the same order.
 2. Branch events. A child axis is attached to its parent axis at
-       pos = (base_distance(child start) - base_distance(parent axis start)) / length(parent axis),
-   i.e. by the path distance from the tree base, which is consistent along axes in TreeQSM
-   tables. (The named parent segment is not used for the position: in real scans many child
-   branches have base distances before or beyond the end of their named parent segment.) Positions are clipped to [0, 1]; the number of clipped events is
-   reported.
+       pos = (d(child start) - d(parent axis start)) / length(parent axis),
+   where d is the path distance from the tree base in one of two frames (`position`):
+   - "base_distance" (default): d = base_distance_m of the segment table. The named parent
+     segment is not used, so a child may sit anywhere along its parent axis, as in TreeQSM tables
+     where children attach part-way along a segment. Positions outside [0, 1] are clipped and the
+     number of clipped events is reported.
+   - "topology": d = sum of length_m along the parent chain, i.e. a child axis starts at the
+     distal end of its named parent segment. Right for tables that start a new segment at every
+     fork (e.g. rTwig); root-to-tip paths then equal the summed segment lengths.
+   The report gives the offset between the two frames (base_distance_m minus the chain distance
+   over non-root segments: median, SD, and a fit on the number of segments on the path) and warns
+   when its median exceeds 0.05 m in the base_distance frame. Axis numbering (branch IDs) is the
+   same in both frames.
 3. Organs. One candidate organ at the tip (pos = 1) of every axis. Which candidates are kept is
    set by `organs` ("all", "random:<n>", "min_order:<k>", "orders:<k1,k2,...>", or an explicit
    list of source segment IDs of axis tips), optionally restricted to axes of at least
@@ -45,7 +53,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
-TLS_CONVERTER_VERSION = "1.0.0"
+TLS_CONVERTER_VERSION = "1.1.0"
+POSITION_FRAMES = ("base_distance", "topology")
+FRAME_OFFSET_WARN_M = 0.05
 REQUIRED_COLUMNS = ("segment", "parent_segment", "branch_order", "length_m", "base_distance_m")
 
 
@@ -156,6 +166,46 @@ def build_axes(rows, children, root) -> tuple[list[dict[str, Any]], dict[int, in
     return axes, seg_axis, n_multi
 
 
+def chain_distances(rows, children, root) -> dict[int, float]:
+    """Path distance from the tree base to the proximal end of every segment: the sum of length_m
+    along the parent chain (a child segment starts at the distal end of its parent segment)."""
+    dist = {root: 0.0}
+    stack = [root]
+    while stack:
+        s = stack.pop()
+        for c in children.get(s, []):
+            dist[c] = dist[s] + rows[s]["length"]
+            stack.append(c)
+    return dist
+
+
+def frame_offset(rows, children, root, chain) -> dict[str, Any]:
+    """base_distance_m minus the chain distance over the non-root segments: median, SD, and a
+    least-squares fit on the number of segments on the path from the root (a constant offset has
+    slope 0; an error that accumulates at forks has slope != 0)."""
+    depth = {root: 0}
+    stack = [root]
+    while stack:
+        s = stack.pop()
+        for c in children.get(s, []):
+            depth[c] = depth[s] + 1
+            stack.append(c)
+    xs = [depth[s] for s in rows if s != root]
+    ys = [rows[s]["base"] - chain[s] for s in rows if s != root]
+    n = len(ys)
+    if n == 0:
+        return {"n_segments": 0, "median_m": None, "sd_m": None, "intercept_m": None, "slope_per_segment_m": None}
+    ys_sorted = sorted(ys)
+    median = ys_sorted[n // 2] if n % 2 else 0.5 * (ys_sorted[n // 2 - 1] + ys_sorted[n // 2])
+    mean_y = sum(ys) / n
+    sd = math.sqrt(sum((y - mean_y) ** 2 for y in ys) / n)
+    mean_x = sum(xs) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
+    return {"n_segments": n, "median_m": round(median, 4), "sd_m": round(sd, 4),
+            "intercept_m": round(mean_y - slope * mean_x, 4), "slope_per_segment_m": round(slope, 6)}
+
+
 # ---------------------------------------------------------------------------------- conversion
 def _parse_organ_policy(organs: Any, axes, rows, min_axis_length: float, seed: int) -> list[int]:
     cand = [i for i, a in enumerate(axes) if a["length"] >= min_axis_length]
@@ -183,12 +233,27 @@ def _parse_organ_policy(organs: Any, axes, rows, min_axis_length: float, seed: i
 
 
 def convert(rows: dict[int, dict[str, Any]], *, organs: Any = "all", min_axis_length: float = 0.0,
-            prune: bool = True, seed: int = 0, source_name: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return (topology JSON in the simSOMA user format, report)."""
+            prune: bool = True, seed: int = 0, source_name: str = "",
+            position: str = "base_distance") -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return (topology JSON in the simSOMA user format, report). `position` is the frame for
+    branch positions: "base_distance" (default) or "topology" (see the module docstring)."""
+    if position not in POSITION_FRAMES:
+        raise ValueError(f"position must be one of {list(POSITION_FRAMES)}, got {position!r}")
     root, children, warnings = check_tree(rows)
     axes, seg_axis, n_multi = build_axes(rows, children, root)
     if n_multi:
         warnings.append(f"{n_multi} segments with several same-order children; extra children start new axes")
+    chain = chain_distances(rows, children, root)
+    offset = frame_offset(rows, children, root, chain)
+    if position == "base_distance" and offset["n_segments"] and abs(offset["median_m"]) > FRAME_OFFSET_WARN_M:
+        warnings.append(f"base_distance_m differs from the sum of length_m along the parent chain by a median of "
+                        f"{offset['median_m']:+.3f} m (SD {offset['sd_m']:.3f} m, {offset['n_segments']} non-root "
+                        "segments); branch positions and root-to-tip paths depend on the frame. If the table starts "
+                        "a new segment at every fork (e.g. rTwig), consider position 'topology'")
+
+    def start_dist(a: dict[str, Any]) -> float:
+        return a["base"] if position == "base_distance" else chain[a["start"]]
+
     parent = [None] * len(axes)
     pos = [None] * len(axes)
     n_clip = 0
@@ -198,7 +263,7 @@ def convert(rows: dict[int, dict[str, Any]], *, organs: Any = "all", min_axis_le
             continue
         j = seg_axis[p]
         P = axes[j]
-        x = (a["base"] - P["base"]) / P["length"] if P["length"] > 0 else 0.0
+        x = (start_dist(a) - start_dist(P)) / P["length"] if P["length"] > 0 else 0.0
         if x < 0 or x > 1:
             n_clip += 1
         parent[i], pos[i] = j, min(1.0, max(0.0, x))
@@ -251,18 +316,20 @@ def convert(rows: dict[int, dict[str, Any]], *, organs: Any = "all", min_axis_le
         "converter": "simSOMA topology_tls", "converter_version": TLS_CONVERTER_VERSION, "source_file": source_name,
         "n_segments": len(rows), "n_axes_total": len(axes), "n_candidate_organs": len(axes),
         "organ_policy": organs if not isinstance(organs, (list, tuple, set)) else f"list of {len(organs)} tip segments",
-        "min_axis_length_m": min_axis_length, "pruned": bool(prune), "seed": seed,
+        "min_axis_length_m": min_axis_length, "pruned": bool(prune), "seed": seed, "position_frame": position,
+        "frame_offset": offset,
         "n_branches": len(branches), "n_branch_events": sum(e["type"] == "branch" for e in events),
         "n_organs": sum(e["type"] == "organ" for e in events),
         "axis_order_counts": {str(k): v for k, v in sorted(_count(axes[i]["order"] for i in order).items())},
         "organ_order_counts": {str(k): v for k, v in sorted(_count(axes[i]["order"] for i in kept_organs).items())},
         "total_length_m": round(sum(lengths), 4), "max_axis_length_m": round(max(lengths), 4),
-        "max_tip_distance_m": round(max(axes[i]["base"] + axes[i]["length"] for i in kept_organs), 4),
+        "max_tip_distance_m": round(max(start_dist(axes[i]) + axes[i]["length"] for i in kept_organs), 4),
         "warnings": warnings,
     }
     topo = {"unit": "meters",
-            "description": f"Converted from TLS segment table {source_name} (simSOMA topology_tls {TLS_CONVERTER_VERSION}); "
-                           f"{report['n_organs']} organs at axis tips, policy {report['organ_policy']}.",
+            "description": f"Converted from TLS segment table {source_name} (simSOMA topology_tls {TLS_CONVERTER_VERSION}, "
+                           f"position frame {position}); {report['n_organs']} organs at axis tips, "
+                           f"policy {report['organ_policy']}.",
             "branches": branches, "events": events, "conversion": {k: v for k, v in report.items() if k != "warnings"}}
     return topo, report
 
@@ -297,6 +364,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--min-axis-length", type=float, default=0.0, help="only axes at least this long (m) carry organs")
     ap.add_argument("--no-prune", action="store_true", help="keep axes without sampled organs downstream")
     ap.add_argument("--seed", type=int, default=0, help="seed for random organ selection")
+    ap.add_argument("--position", choices=POSITION_FRAMES, default="base_distance",
+                    help="frame for branch positions: base_distance (default; base_distance_m column) or topology "
+                         "(sum of length_m along the parent chain; for tables with a new segment at every fork)")
     ap.add_argument("--report", type=Path, default=None, help="write the conversion report (JSON)")
     ap.add_argument("--axis-table", type=Path, default=None, help="write segment -> axis membership (CSV)")
     a = ap.parse_args(argv)
@@ -305,7 +375,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if organs.startswith("@"):
         organs = [int(x) for x in Path(organs[1:]).read_text().split() if x.strip()]
     topo, report = convert(rows, organs=organs, min_axis_length=a.min_axis_length, prune=not a.no_prune,
-                           seed=a.seed, source_name=a.segments.name)
+                           seed=a.seed, source_name=a.segments.name, position=a.position)
     a.out_json.parent.mkdir(parents=True, exist_ok=True)
     a.out_json.write_text(json.dumps(topo, indent=1) + "\n")
     if a.report:
@@ -313,7 +383,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.axis_table:
         write_axis_table(rows, a.axis_table)
     print(json.dumps({k: report[k] for k in ("n_segments", "n_axes_total", "n_branches", "n_organs", "total_length_m",
-                                              "warnings")}, indent=2))
+                                              "position_frame", "frame_offset", "warnings")}, indent=2))
     return 0
 
 

@@ -1091,7 +1091,7 @@ def _grid_subset_n_sets(modules: Dict[str, Any], *, grid_subset: Any = None) -> 
 
 
 
-TLS_INPUT_KEYS = {"segments", "organs", "min_axis_length", "prune", "seed"}
+TLS_INPUT_KEYS = {"segments", "organs", "min_axis_length", "prune", "seed", "position"}
 
 
 def _tls_topology_path(cfg: Dict[str, Any], *, config_path: Path) -> Path:
@@ -1137,11 +1137,14 @@ def _materialize_tls_topology(cfg: Dict[str, Any], *, config_path: Path) -> None
     prune = tls.get("prune", True)
     if not isinstance(prune, bool):
         raise ValueError("topology.topology_tls.prune must be true or false.")
+    position = tls.get("position", "base_distance")
+    if position not in ("base_distance", "topology"):
+        raise ValueError("topology.topology_tls.position must be 'base_distance' or 'topology'.")
 
     from . import topology_tls
     rows = topology_tls.read_segment_table(seg_path)
     topo, report = topology_tls.convert(rows, organs=organs, min_axis_length=min_len, prune=prune,
-                                        seed=seed, source_name=seg_path.name)
+                                        seed=seed, source_name=seg_path.name, position=position)
     report["source_sha256"] = _sha256_file(seg_path)
     out = _tls_topology_path(cfg, config_path=config_path)
     out.parent.mkdir(parents=True, exist_ok=True)

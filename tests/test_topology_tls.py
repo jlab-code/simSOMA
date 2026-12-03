@@ -78,6 +78,79 @@ class TLSTests(unittest.TestCase):
 
 
 
+# rTwig-style table: a new segment starts at every fork, so a child starts at the distal end of its
+# parent segment. Chain distances: 1:0, 2:2, 3:4, 8:6 (trunk 1-2-3-8, 7 m); 4:4, 5:5, 9:6 (axis 4-5-9,
+# 2.5 m); 6:6 (axis 6); 7:6 (axis 7, on segment 5). base_distance_m = chain + OFFSET except the root.
+OFFSET = -0.7
+CHAIN = {1: 0.0, 2: 2.0, 3: 4.0, 8: 6.0, 4: 4.0, 5: 5.0, 9: 6.0, 6: 6.0, 7: 6.0}
+RTWIG = [(1, 0, 0, 2.0, 30), (2, 1, 0, 2.0, 25), (3, 2, 0, 2.0, 20), (8, 3, 0, 1.0, 15), (4, 2, 1, 1.0, 8),
+         (5, 4, 1, 1.0, 6), (9, 5, 1, 0.5, 5), (6, 3, 1, 0.5, 5), (7, 5, 2, 0.4, 2)]
+
+
+def rtwig_rows(offset):
+    return [(s, p, o, length, (CHAIN[s] + offset) if p else 0.0, dia) for s, p, o, length, dia in RTWIG]
+
+
+class TLSFrameTests(unittest.TestCase):
+    """position frames (simSOMA 0.3.1): base_distance (default) and topology; frame-offset report."""
+
+    def _convert(self, offset, position):
+        rows = topology_tls.read_segment_table(write(rtwig_rows(offset)))
+        topo, rep = topology_tls.convert(rows, prune=False, position=position)
+        br = {b["source_start_segment"]: b for b in topo["branches"]}
+        ev = {e["target"]: e["pos"] for e in topo["events"] if e["type"] == "branch"}
+        return topo, rep, br, ev
+
+    def test_offset_report_and_warning(self):
+        _, rep, _, _ = self._convert(OFFSET, "base_distance")
+        off = rep["frame_offset"]
+        self.assertEqual(off["n_segments"], 8)
+        self.assertAlmostEqual(off["median_m"], OFFSET); self.assertAlmostEqual(off["intercept_m"], OFFSET)
+        self.assertAlmostEqual(off["sd_m"], 0.0); self.assertAlmostEqual(off["slope_per_segment_m"], 0.0)
+        self.assertEqual(rep["position_frame"], "base_distance")
+        self.assertTrue(any("base_distance_m differs" in w for w in rep["warnings"]))
+        _, rep_t, _, _ = self._convert(OFFSET, "topology")
+        self.assertFalse(any("base_distance_m differs" in w for w in rep_t["warnings"]))
+        self.assertEqual(rep_t["frame_offset"], off)                      # reported in both frames
+        _, rep0, _, _ = self._convert(0.0, "base_distance")
+        self.assertEqual(rep0["warnings"], [])
+
+    def test_topology_frame_paths_equal_chain(self):
+        topo, rep, br, ev = self._convert(OFFSET, "topology")
+        self.assertAlmostEqual(ev[br[4]["id"]], 4.0 / 7.0)                # distal end of segment 2
+        self.assertAlmostEqual(ev[br[6]["id"]], 6.0 / 7.0)
+        self.assertAlmostEqual(ev[br[7]["id"]], (6.0 - 4.0) / 2.5)
+        for b in topo["branches"]:                                        # root-to-tip = summed lengths
+            tip = b["source_tip_segment"]
+            self.assertAlmostEqual(b["end_age"], CHAIN[tip] + dict((s, l) for s, _, _, l, _ in RTWIG)[tip])
+        self.assertAlmostEqual(rep["max_tip_distance_m"], 7.0)                # trunk tip: 6 + 1 m
+
+    def test_base_distance_frame_unchanged_and_offset_shifts_first_axis(self):
+        topo, rep, br, ev = self._convert(OFFSET, "base_distance")
+        self.assertAlmostEqual(ev[br[4]["id"]], (4.0 + OFFSET) / 7.0)    # laterals of the trunk shift by the offset
+        self.assertAlmostEqual(ev[br[7]["id"]], (6.0 - 4.0) / 2.5)        # within other axes the offset cancels
+        self.assertAlmostEqual(br[7]["end_age"], 6.4 + OFFSET)
+        # same as 0.3.0 on the fixture with children part-way along segments
+        rows = topology_tls.read_segment_table(write(ROWS))
+        b = topology_tls.convert(rows, prune=False)
+        d = topology_tls.convert(rows, prune=False, position="base_distance")
+        self.assertEqual(b, d)
+
+    def test_frames_agree_without_offset(self):
+        t_b, _, _, _ = self._convert(0.0, "base_distance")
+        t_t, _, _, _ = self._convert(0.0, "topology")
+        self.assertEqual(t_b["branches"], t_t["branches"]); self.assertEqual(t_b["events"], t_t["events"])
+
+    def test_invalid_frame_and_cli(self):
+        rows = topology_tls.read_segment_table(write(ROWS))
+        with self.assertRaises(ValueError):
+            topology_tls.convert(rows, position="chain")
+        seg = write(rtwig_rows(OFFSET)); out = seg.parent / "t.json"; rep = seg.parent / "r.json"
+        self.assertEqual(topology_tls.main([str(seg), str(out), "--position", "topology", "--report", str(rep)]), 0)
+        r = json.loads(rep.read_text())
+        self.assertEqual(r["position_frame"], "topology"); self.assertAlmostEqual(r["frame_offset"]["median_m"], OFFSET)
+
+
 class TLSConfigInputTests(unittest.TestCase):
     """topology.topology_tls: TLS segment table as a config input mode."""
 
@@ -119,6 +192,19 @@ class TLSConfigInputTests(unittest.TestCase):
                 rfc._materialize_tls_topology(cfg, config_path=cfgp)
         rfc, cfg, cfgp = self._cfg({"topology_tls": str(d / "missing.txt"), "mapping_rate": 5.0}, d)
         with self.assertRaises(FileNotFoundError):
+            rfc._materialize_tls_topology(cfg, config_path=cfgp)
+
+    def test_position_key(self):
+        seg = write(rtwig_rows(OFFSET)); d = seg.parent
+        rfc, cfg, cfgp = self._cfg({"topology_tls": {"segments": str(seg), "position": "topology"},
+                                    "mapping_rate": 5.0}, d)
+        rfc._materialize_tls_topology(cfg, config_path=cfgp)
+        got = json.loads(Path(cfg["topology_json"]).read_text())
+        ref = topology_tls.convert(topology_tls.read_segment_table(seg), source_name=seg.name, position="topology")[0]
+        self.assertEqual(got, ref)
+        rfc, cfg, cfgp = self._cfg({"topology_tls": {"segments": str(seg), "position": "chain"},
+                                    "mapping_rate": 5.0}, d)
+        with self.assertRaisesRegex(ValueError, "position"):
             rfc._materialize_tls_topology(cfg, config_path=cfgp)
 
     def test_example_config_and_table(self):
