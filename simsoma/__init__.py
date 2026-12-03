@@ -5,4 +5,4 @@ Modules with a command-line interface run as ``python -m simsoma.<module>``; the
 the ``simsoma`` command (``simsoma.cli``). The shared sequencing observation model is the separate
 ``plantsoma_obs`` package, which is installed together with simSOMA.
 """
-__version__ = "0.3.0"
+__version__ = "0.3.1"

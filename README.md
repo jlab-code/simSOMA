@@ -11,7 +11,9 @@ This repository accompanies the paper:
 
 ## Status
 
-Version 0.3.0 (release cited in the paper). Changes are listed in `CHANGELOG.md`.
+Version 0.3.1. Version 0.3.0 is the release cited in the paper; 0.3.1 adds a choice of frame for
+branch positions to `topology-from-tls` (`--position`, `simSOMA_docs/tls_topology.md`) and leaves
+simulated values unchanged. Changes are listed in `CHANGELOG.md`.
 Version 0.3.0 fixes a seed collision of earlier versions that affects large topologies and therefore
 draws different random numbers for a given seed than v0.2.3; it also moves the simulator modules into
 the `simsoma` package (`from simsoma import pipeline_wrapper`). The notation of the documentation

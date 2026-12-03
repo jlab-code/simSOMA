@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1 — 2026-12-03
+
+Simulated values are unchanged; `topology-from-tls` gains a choice of frame for branch positions.
+
+- **TLS converter 1.1.0: frame for branch positions.** `simsoma topology-from-tls --position
+  {base_distance,topology}` (configuration key `topology.topology_tls.position`, API
+  `topology_tls.convert(..., position=...)`). `base_distance` (default) places a child axis by
+  `base_distance_m`, as in 0.3.0. `topology` places it at the distal end of its named parent segment,
+  by the sum of `length_m` along the parent chain, so that root-to-tip paths equal the summed segment
+  lengths; use it for tables that start a new segment at every fork (e.g. rTwig). In such tables
+  `base_distance_m` can be offset from the chain by a near-constant amount, which in the default
+  frame lowers the laterals of the trunk and shortens root-to-tip paths.
+- **Frame-offset report.** The conversion report (`frame_offset`) gives the median, SD and a
+  least-squares fit (intercept, slope per segment on the path) of `base_distance_m` minus the chain
+  distance over the non-root segments, and warns when the median exceeds 0.05 m in the
+  `base_distance` frame. Axes and branch IDs are the same in both frames.
+- **Default output unchanged.** The default frame gives the same branches and events as 0.3.0;
+  simulation outputs of `simSOMA_configs/example_tls_tree.json` are identical. The topology JSON's
+  description and `conversion` block now name converter 1.1.0 and the frame.
+- Documentation `simSOMA_docs/tls_topology.md` ("Rules", "Path distances"); 59 tests (6 new).
+
 ## 0.3.0 — 2026-11-20 (release cited in the paper)
 
 Simulated values change for a given seed (seed fix, below); the model is unchanged.
