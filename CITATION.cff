@@ -6,7 +6,7 @@ authors:
     given-names: "Frank"
 version: "0.3.1"
 date-released: 2026-12-03
-doi: "10.5281/zenodo.24387363"
+doi: "10.5281/zenodo.23274013"
 url: "https://github.com/jlab-code/simSOMA"
 repository-code: "https://github.com/jlab-code/simSOMA"
 license: "MIT"
